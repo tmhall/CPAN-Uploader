@@ -18,6 +18,7 @@ use Getopt::Long::Descriptive 0.084;
 
     -u --user          your PAUSE username
     -p --password      the password to your PAUSE account
+    --token-file       file holding a PAUSE API token, used instead of the password
     -d --directory     a dir in your CPAN space in which to put the file
     --http-proxy       URL of the http proxy to use in uploading
     --ignore-errors    instead of aborting, continue to next file on error
@@ -43,6 +44,19 @@ currently doesn't prompt for a password at decryption time:
     gpg -ea > $HOME/.pause
     # OR, encrypt a file you already created:
     gpg -ea $HOME/.pause && mv $HOME/.pause{.asc,}
+
+=head2 Uploading with a token
+
+Instead of a password, you can upload with a PAUSE API token, which you
+generate on PAUSE.  A token expires, can be revoked, and can't log in to
+PAUSE's web interface.  Put it in C<.pause> instead of the user and password:
+
+  token EXAMPLE:token-id:token-secret
+
+or give C<--token-file> a file holding just the token.  The file must not be
+readable by anyone else.  With a token, C<--user> and C<--password> aren't
+needed, and C<--directory> can't be used: PAUSE's API uploads to your top
+directory.  Giving C<--password> uploads with the password instead.
 
 =head1 SEE ALSO
 
@@ -72,6 +86,7 @@ my ($opt, $usage) = describe_options(
   [],
   [ "user|u=s"      => "your PAUSE username" ],
   [ "password|p=s"  => "the password to your PAUSE account" ],
+  [ "token-file=s"  => "file holding a PAUSE API token, used instead of the password" ],
   [ "directory|d=s" => "a dir in your CPAN space in which to put the files" ],
   [ "http-proxy=s"  => "URL of the http proxy to use in uploading" ],
   [ "ignore-errors" => "instead of aborting, continue to next file on error" ],
@@ -90,20 +105,27 @@ my $from_file = CPAN::Uploader->read_config_file($opt->config);
 
 die "Please provide at least one file name.\n" . $usage unless @ARGV;
 
-$arg{user} = $opt->_specified('user') ? $opt->user : $from_file->{user};
+my $token = defined $opt->token_file ? read_token_file($opt->token_file)
+          : $from_file->{token};
 
-die "Please provide a value for --user\n" unless defined $arg{user};
+if (defined $token and ! $opt->_specified('password')) {
+  $arg{token} = $token;
+} else {
+  $arg{user} = $opt->_specified('user') ? $opt->user : $from_file->{user};
 
-$arg{user} = uc $arg{user};
+  die "Please provide a value for --user\n" unless defined $arg{user};
 
-$arg{password} = $opt->password if $opt->_specified('password');
+  $arg{user} = uc $arg{user};
 
-if (
-  ! $arg{password}
-  and defined $from_file->{user}
-  and ($arg{user} eq uc $from_file->{user})
-) {
-  $arg{password} = $from_file->{password};
+  $arg{password} = $opt->password if $opt->_specified('password');
+
+  if (
+    ! $arg{password}
+    and defined $from_file->{user}
+    and ($arg{user} eq uc $from_file->{user})
+  ) {
+    $arg{password} = $from_file->{password};
+  }
 }
 
 $arg{debug}  = 1 if $opt->verbose;
@@ -111,7 +133,7 @@ $arg{subdir} = $opt->directory if defined $opt->directory;
 
 $arg{ $_ } = $opt->$_ for grep { defined $opt->$_ } qw(dry_run http_proxy retries retry_delay);
 
-if (! $arg{password}) {
+if (! $arg{token} and ! $arg{password}) {
   require Term::ReadKey;
   local $| = 1;
   print "PAUSE Password: ";
@@ -162,4 +184,21 @@ foreach my $file (@ARGV) {
     die $@ unless $opt->ignore_errors;
     warn $@;
   }
+}
+
+sub read_token_file {
+  my ($filename) = @_;
+
+  open my $fh, '<', $filename or die "can't open $filename for reading: $!\n";
+
+  if ($^O ne 'MSWin32' and (stat $fh)[2] & 077) {
+    die "$filename can be read or changed by others; run: chmod 600 $filename\n";
+  }
+
+  my ($token) = do { local $/; <$fh> } =~ /\A\s*(\S+?)\s*\z/;
+
+  die "$filename should hold one PAUSE token, like user:token_id:secret\n"
+    unless defined $token and $token =~ /\A[^:]+:[^:]+:[^:]+\z/;
+
+  return $token;
 }

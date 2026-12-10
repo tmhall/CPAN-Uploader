@@ -17,10 +17,14 @@ use File::Basename ();
 use File::Spec;
 use HTTP::Request::Common qw(POST);
 use HTTP::Status;
+use JSON::PP ();
 use LWP::UserAgent;
 
 my $UPLOAD_URI = $ENV{CPAN_UPLOADER_UPLOAD_URI}
               || 'https://pause.perl.org/pause/authenquery?ACTION=add_uri';
+
+my $API_UPLOAD_URI = $ENV{CPAN_UPLOADER_API_UPLOAD_URI}
+                  || 'https://pause.perl.org/api/upload';
 
 =method upload_file
 
@@ -30,8 +34,9 @@ my $UPLOAD_URI = $ENV{CPAN_UPLOADER_UPLOAD_URI}
 
 Valid arguments are:
 
-  user        - (required) your CPAN / PAUSE id
-  password    - (required) your CPAN / PAUSE password
+  user        - your CPAN / PAUSE id
+  password    - your CPAN / PAUSE password
+  token       - a PAUSE API token, used instead of user and password
   subdir      - the directory (under your home directory) to upload to
   http_proxy  - uri of the http proxy to use
   upload_uri  - uri of the upload handler; usually the default (PAUSE) is right
@@ -39,9 +44,26 @@ Valid arguments are:
   retries     - number of retries to perform on upload failure (5xx response)
   retry_delay - number of seconds to wait between retries
 
+Either C<token>, or both C<user> and C<password>, are required.
+
 This method attempts to actually upload the named file to the CPAN.  It will
 raise an exception on error. C<upload_uri> can also be set through the ENV
-variable C<CPAN_UPLOADER_UPLOAD_URI>.
+variable C<CPAN_UPLOADER_UPLOAD_URI>, or, when uploading with a token,
+C<CPAN_UPLOADER_API_UPLOAD_URI>.
+
+=head2 Uploading with a token
+
+PAUSE can generate API tokens for uploading.  A token can be limited to IP
+ranges, expires, can be revoked, and can't log in to PAUSE's web interface,
+so it's safer to keep on disk than your password.  Generate one on PAUSE; it
+looks like C<user:token_id:secret>.
+
+With a token, the file is sent to PAUSE's API, at
+L<https://pause.perl.org/api/upload>, which always puts it in your top
+directory, so C<subdir> can't be used with C<token>.
+
+When PAUSE refuses an upload, such as for an invalid or expired token, the
+exception gives PAUSE's reason, and the upload isn't retried.
 
 =cut
 
@@ -98,7 +120,10 @@ sub _ua_string {
   return "$class/$version";
 }
 
-sub uri { shift->{upload_uri} || $UPLOAD_URI }
+sub uri {
+  my ($self) = @_;
+  return $self->{upload_uri} || ($self->{token} ? $API_UPLOAD_URI : $UPLOAD_URI);
+}
 sub target { shift->{target} || 'PAUSE' }
 
 sub _upload {
@@ -113,7 +138,9 @@ sub _upload {
   $agent->env_proxy;
   $agent->proxy(http => $self->{http_proxy}) if $self->{http_proxy};
 
-  my $uri = $self->{upload_uri} || $UPLOAD_URI;
+  my $uri = $self->uri;
+
+  return $self->_upload_with_token($agent, $uri, $file) if $self->{token};
 
   my $type = 'form-data';
   my %content = (
@@ -189,6 +216,94 @@ sub _upload {
   }
 }
 
+sub _upload_with_token {
+  my ($self, $agent, $uri, $file) = @_;
+
+  my $request = POST(
+    $uri,
+    Authorization => "Bearer $self->{token}",
+    Content_Type  => 'form-data',
+    Content       => [ file => [ $file ] ],
+  );
+
+  if ($self->{debug}) {
+    my $shown = $request->clone;
+    $shown->header(Authorization => 'Bearer (token hidden)');
+
+    my $DEBUG_METHOD = $ENV{CPAN_UPLOADER_DISPLAY_HTTP_BODY}
+                     ? 'as_string'
+                     : 'headers_as_string';
+
+    $self->log_debug(
+      "----- REQUEST BEGIN -----\n" .
+      $shown->$DEBUG_METHOD . "\n" .
+      "----- REQUEST END -------\n"
+    );
+  }
+
+  $self->log("POSTing upload for $file to $uri");
+  my $response = $agent->request($request);
+
+  $self->log_debug(
+    "----- RESPONSE BEGIN -----\n" .
+    $response->as_string . "\n" .
+    "----- RESPONSE END -------\n"
+  );
+
+  my $basename = File::Basename::basename($file);
+  my @reasons  = $self->_reasons_in_api_response($response);
+
+  if ($response->is_success) {
+    my $result = @reasons ? join('; ', @reasons) : $response->message;
+    $self->log($self->target . " accepted $basename: $result");
+    return;
+  }
+
+  # PAUSE gave a reason, so it refused the upload, and trying again won't help
+  if (@reasons) {
+    my $reasons = join '; ', @reasons;
+    my $hint = $reasons eq 'Invalid token'
+             ? "The token may have expired or been revoked; generate a new one on PAUSE.\n"
+             : '';
+
+    die $self->target, " refused $basename (HTTP ", $response->code, "): $reasons\n", $hint;
+  }
+
+  die "request failed with error code ", $response->code,
+    "\n  Message: ", $response->message, "\n";
+}
+
+# PAUSE's API answers in JSON: {"result":...} or {"error":...}, where the
+# error may be a list.  When a token is refused, its error handler fails
+# instead, and the reasons are only in the stash dump on Mojolicious's
+# development-mode error page, HTML-escaped.
+sub _reasons_in_api_response {
+  my ($self, $response) = @_;
+
+  my $content = $response->decoded_content // '';
+  my $reply   = eval { JSON::PP->new->decode($content) };
+
+  if (ref $reply eq 'HASH') {
+    my $error = $reply->{error};
+    my @reasons = defined $reply->{result} ? ($reply->{result})
+                : ref $error eq 'ARRAY'    ? @$error
+                : defined $error           ? ($error)
+                :                            ();
+
+    return @reasons;
+  }
+
+  my %character_for = (quot => '"', gt => '>', lt => '<', amp => '&', '#39' => q{'});
+  (my $text = $content) =~ s/&(quot|gt|lt|amp|#39);/$character_for{$1}/g;
+
+  my ($error_list) = $text =~ /"ERROR" => \[(.*?)\]/s
+    or return;
+
+  my @reasons = $error_list =~ /"((?:[^"\\]|\\.)*)"/g;
+
+  return @reasons;
+}
+
 
 =method new
 
@@ -204,7 +319,13 @@ Valid arguments are the same as those to C<upload_file>.
 sub new {
   my ($class, $arg) = @_;
 
-  $arg->{$_} or Carp::croak("missing $_ argument") for qw(user password);
+  if ($arg->{token}) {
+    Carp::croak("subdir can't be used with token: PAUSE's API uploads to your top directory")
+      if $arg->{subdir};
+  } else {
+    $arg->{$_} or Carp::croak("missing $_ argument") for qw(user password);
+  }
+
   bless $arg => $class;
 }
 
